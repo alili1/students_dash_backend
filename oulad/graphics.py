@@ -51,6 +51,14 @@ def quantiles(values, mode):
     size = len(values)
     points = min(size, 101)
     normal = NormalDist()
+
+    # Интерполирует наблюдаемый квантиль между соседними значениями.
+    def observed(probability):
+        position = probability * (size - 1)
+        left = int(position)
+        right = min(left + 1, size - 1)
+        return values[left] + (position - left) * (values[right] - values[left])
+
     result = []
     for index in range(points):
         # Для Q–Q берёт внутренние вероятности, чтобы получить конечные квантили.
@@ -60,19 +68,27 @@ def quantiles(values, mode):
         else:
             probability = index / (points - 1) if points > 1 else 0.5
             x = probability * 100
-        # Интерполирует наблюдаемый квантиль между соседними значениями.
-        position = probability * (size - 1)
-        left = int(position)
-        right = min(left + 1, size - 1)
-        y = values[left] + (position - left) * (values[right] - values[left])
-        result.append({"x": x, "y": y})
-    return {"points": result}
+        result.append({"x": x, "y": observed(probability)})
+
+    data = {"points": result}
+    if mode == "normal" and size >= 2:
+        # Опорная прямая проходит через первый и третий квартили выборки.
+        x1, x3 = normal.inv_cdf(0.25), normal.inv_cdf(0.75)
+        y1, y3 = observed(0.25), observed(0.75)
+        slope = (y3 - y1) / (x3 - x1)
+        data["reference"] = [
+            {"x": x, "y": y1 + slope * (x - x1)}
+            for x in (result[0]["x"], result[-1]["x"])
+        ]
+    return data
 
 
 # Вычисляет симметричную матрицу коэффициентов Пирсона и числа наблюдений.
-def correlation_matrix(metrics):
+def correlation_matrix(metrics, enrollments=None):
     fields = [METRICS[metric][1] for metric in metrics]
-    data = list(Enrollment.objects.values_list(*fields))
+    if enrollments is None:
+        enrollments = Enrollment.objects.all()
+    data = list(enrollments.values_list(*fields))
     matrix = [[None for _ in metrics] for _ in metrics]
     for i in range(len(metrics)):
         for j in range(i, len(metrics)):
@@ -100,11 +116,24 @@ def graphics(request):
             "metrics": [{"id": key, "label": label} for key, (label, _) in METRICS.items()],
         })
 
+    # Все графики используют одну и ту же выбранную группу записей.
+    enrollments = Enrollment.objects.all()
+    cohort_fields = {
+        "module": "presentation__module_code",
+        "presentation": "presentation__presentation_code",
+        "outcome": "final_result",
+        "age": "age_band",
+    }
+    for parameter, field in cohort_fields.items():
+        value = request.GET.get(parameter)
+        if value:
+            enrollments = enrollments.filter(**{field: value})
+
     if chart == "correlation":
         metrics = request.GET.getlist("metric") or list(METRICS)
         if len(metrics) < 2 or len(set(metrics)) != len(metrics) or any(key not in METRICS for key in metrics):
             return JsonResponse({"error": "Select at least two different supported metrics."}, status=400)
-        return JsonResponse(correlation_matrix(metrics))
+        return JsonResponse({"count": enrollments.count(), **correlation_matrix(metrics, enrollments)})
 
     if chart not in {"histogram", "quantile"}:
         return JsonResponse({"error": "Unsupported chart."}, status=400)
@@ -127,6 +156,6 @@ def graphics(request):
 
     # Загружает выбранный столбец и исключает пропуски перед расчётом.
     field = METRICS[metric][1]
-    values = [value for value in Enrollment.objects.values_list(field, flat=True) if is_observed(value)]
+    values = [value for value in enrollments.values_list(field, flat=True) if is_observed(value)]
     chart_data = distribution(values, bins) if chart == "histogram" else quantiles(values, mode)
     return JsonResponse({"count": len(values), **chart_data})
