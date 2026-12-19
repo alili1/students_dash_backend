@@ -1,17 +1,18 @@
 from math import sqrt, isfinite
 
-from django.db.models import Sum
 from django.http import JsonResponse
 from django.views.decorators.http import require_safe
 
-from .models import Activity, Enrollment
+from .models import Enrollment
 
 
 # Метод наименьших квадратов с QR-разложением и повторной ортогонализацией.
-def fit_polynomial(days, values, degree):
-    center = (days[0] + days[-1]) / 2
-    scale = (days[-1] - days[0]) / 2
-    z = [(day - center) / scale for day in days]
+def fit_polynomial(clicks, values, degree):
+    center = (min(clicks) + max(clicks)) / 2
+    scale = (max(clicks) - min(clicks)) / 2
+    if scale == 0:
+        raise ValueError("At least six distinct click totals are required.")
+    z = [(click - center) / scale for click in clicks]
     columns = [[value ** power for value in z] for power in range(degree + 1)]
     q = []
     r = [[0.0] * (degree + 1) for _ in columns]
@@ -33,8 +34,8 @@ def fit_polynomial(days, values, degree):
         coefficients[i] = (rhs[i] - sum(r[i][j] * coefficients[j]
                                        for j in range(i + 1, degree + 1))) / r[i][i]
 
-    def predict(day):
-        x = (day - center) / scale
+    def predict(clicks):
+        x = (clicks - center) / scale
         result = 0.0
         for coefficient in reversed(coefficients):
             result = result * x + coefficient
@@ -45,53 +46,39 @@ def fit_polynomial(days, values, degree):
 
 @require_safe
 def approximations(request):
-    try:
-        start = int(request.GET.get("start", 0))
-        end = int(request.GET.get("end", 55))
-        horizon = int(request.GET.get("horizon", 7))
-        if not -365 <= start < end <= 365 or end - start < 6:
-            raise ValueError("Choose at least 7 training days between day -365 and day 365.")
-        if not 1 <= horizon <= 14:
-            raise ValueError("Forecast horizon must be between 1 and 14 days.")
-    except ValueError as exc:
-        return JsonResponse({"error": str(exc)}, status=400)
-
-    enrollments = Enrollment.objects.all()
+    enrollments = Enrollment.objects.filter(mean_score__isnull=False)
     for parameter, field in {
         "module": "presentation__module_code", "presentation": "presentation__presentation_code",
         "outcome": "final_result", "age": "age_band",
     }.items():
         if request.GET.get(parameter):
             enrollments = enrollments.filter(**{field: request.GET[parameter]})
-    count = enrollments.count()
-    if not count:
-        return JsonResponse({"error": "No enrollments match these filters."}, status=400)
-
-    # Значения после конца обучения используются только для сравнения с прогнозом.
-    totals = dict(Activity.objects.filter(
-        enrollment__in=enrollments, day__gte=start, day__lte=end + horizon,
-    ).values("day").annotate(total=Sum("clicks")).values_list("day", "total"))
-    if not any(day <= end for day in totals):
-        return JsonResponse({"error": "No recorded VLE activity in the training period."}, status=400)
-    days = list(range(start, end + 1))
-    values = [totals.get(day, 0) for day in days]
-    future = list(range(end + 1, end + horizon + 1))
+    rows = list(enrollments.order_by("total_clicks", "pk").values_list("total_clicks", "mean_score"))
+    if len({clicks for clicks, score in rows}) < 6:
+        return JsonResponse({"error": "At least six distinct click totals with recorded scores are required."}, status=400)
+    clicks, scores = map(list, zip(*rows))
+    if not all(isfinite(score) for score in scores):
+        return JsonResponse({"error": "Recorded scores must be finite."}, status=400)
+    curve_clicks = [clicks[0] + (clicks[-1] - clicks[0]) * i / 200 for i in range(201)]
+    mean_score = sum(scores) / len(scores)
+    variation = sum((score - mean_score) ** 2 for score in scores)
     models = []
-    variation = sum((value - sum(values) / len(values)) ** 2 for value in values)
     for degree in range(1, 6):
-        coefficients, center, scale, predict = fit_polynomial(days, values, degree)
-        fitted = [predict(day) for day in days]
-        forecast = [predict(day) for day in future]
-        squared_error = sum((actual - fitted_value) ** 2 for actual, fitted_value in zip(values, fitted))
-        if not all(isfinite(value) for value in fitted + forecast + coefficients):
-            return JsonResponse({"error": "Numerical overflow. Choose a different training period."}, status=400)
+        try:
+            coefficients, center, scale, predict = fit_polynomial(clicks, scores, degree)
+        except ValueError as exc:
+            return JsonResponse({"error": str(exc)}, status=400)
+        fitted = [predict(value) for value in clicks]
+        curve = [predict(value) for value in curve_clicks]
+        squared_error = sum((actual - estimate) ** 2 for actual, estimate in zip(scores, fitted))
+        if not all(isfinite(value) for value in fitted + curve + coefficients):
+            return JsonResponse({"error": "Numerical overflow. Choose a different cohort."}, status=400)
         models.append({
             "degree": degree, "coefficients": coefficients, "center": center, "scale": scale,
-            "fit": fitted, "forecast": forecast, "rmse": sqrt(squared_error / len(days)),
+            "curve": curve, "rmse": sqrt(squared_error / len(scores)),
             "r2": 1 - squared_error / variation if variation else None,
         })
     return JsonResponse({
-        "count": count, "days": days, "values": values, "future_days": future,
-        "actual_future": [totals.get(day) for day in future], "models": models,
+        "count": len(rows), "clicks": clicks, "scores": scores,
+        "curve_clicks": curve_clicks, "models": models, "metrics_on": "training",
     }, json_dumps_params={"allow_nan": False})
-
